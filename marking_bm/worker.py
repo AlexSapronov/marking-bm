@@ -288,7 +288,7 @@ class Worker:
                     )
                     if not previous:
                         raise ValueError("Исходная операция повтора не найдена; требуется сверка")
-                    allow_fts_control = self.g.verify_introduction_retry(previous)
+                    allow_fts_control = self.g.verify_introduction_retry(previous, check_codes=False)
             allowed_status_ex = (None, "EMPTY", "FTS_RESPOND_NOT_OK")
             if not retry:
                 allowed_status_ex += ("FTS_CONTROL",)
