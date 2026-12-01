@@ -6,7 +6,7 @@ import sqlite3
 import zipfile
 import pytest
 from marking_bm.db import Store
-from conftest import add_doc, advance, client, TN
+from conftest import add_doc, advance, client, sign_all, TN
 
 
 def prepare_atks(env):
