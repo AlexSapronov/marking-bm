@@ -323,8 +323,8 @@ class Gateway:
             raise RemoteError("ЧЗ не подтвердил ID операции", True)
         return {"id": self.mutation_id(r[key]), "complete": False}
 
-    def verify_introduction_retry(self, op):
-        """Verify a terminal result and the unchanged original set before retry."""
+    def verify_introduction_retry(self, op, *, check_codes=True):
+        """Verify the source document and, optionally, the unchanged original code set."""
         payload = json.loads(op["payload"])
         products = payload["products_list"]
         cises = [c["cis"] for a in products for c in a["children"]]
@@ -346,6 +346,11 @@ class Gateway:
                 terminal == "CHECKED_NOT_OK"
                 and missing_fts_response_error(document)
             )
+        # The worker calls this again immediately before dispatch, but current
+        # code statuses are checked separately by worker.preflight(). Avoid
+        # requiring the previous statusEx snapshot to remain unchanged.
+        if not check_codes:
+            return allow_fts_control
         info = self.info(cises + [a["atk"] for a in products])
         inn = self.config()["inn"]
         allowed_status_ex = (None, "EMPTY", "FTS_RESPOND_NOT_OK")
