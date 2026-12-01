@@ -59,6 +59,31 @@ def report_rejection_message(response):
     return "Отчёт отклонён СУЗ. Проверьте причину в ЛК ЧЗ перед повторной отправкой."
 
 
+def missing_fts_response_error(document):
+    """Match the explicit terminal CRPT error for a missing FTS response."""
+    fragments = []
+
+    def walk(value, depth=0):
+        if depth > 6 or len(fragments) >= 60:
+            return
+        if isinstance(value, str):
+            fragments.append(value[:2000])
+        elif isinstance(value, dict):
+            for child in list(value.values())[:20]:
+                if isinstance(child, (dict, list, str)):
+                    walk(child, depth + 1)
+        elif isinstance(value, list):
+            for child in value[:25]:
+                walk(child, depth + 1)
+
+    if isinstance(document, dict):
+        for key in ("errors", "commonErrors", "error", "errorMessage", "message", "description"):
+            if key in document:
+                walk(document[key])
+    details = re.sub(r"\s+", " ", " ".join(fragments)).casefold()
+    return re.search(r"отсутствует\s+ответ\s+от\s+фтс", details) is not None
+
+
 class Gateway:
     def __init__(self, settings, config, transport=None):
         self.settings, self.config, self.transport = settings, config, transport
@@ -298,31 +323,48 @@ class Gateway:
             raise RemoteError("ЧЗ не подтвердил ID операции", True)
         return {"id": self.mutation_id(r[key]), "complete": False}
 
-    def verify_introduction_retry(self, op):
-        """Confirm terminal rejection and that the entire original set is still eligible."""
+    def verify_introduction_retry(self, op, *, check_codes=True):
+        """Verify the source document and, optionally, the unchanged original code set."""
         payload = json.loads(op["payload"])
         products = payload["products_list"]
         cises = [c["cis"] for a in products for c in a["children"]]
         terminal = None
+        allow_fts_control = False
         if op["external_id"]:
             ext = op["external_id"]
             r = self.request("GET", self.settings.true_url + f"/api/v4/true-api/doc/{ext}/info",
                              params={"pg": "radio", "body": "true", "content": "true"})
             if not isinstance(r, list) or len(r) != 1 or r[0].get("number") != ext:
                 raise ValueError("ЧЗ не подтвердил исходный документ; повтор запрещён")
-            terminal = r[0].get("status")
+            document = r[0]
+            terminal = document.get("status")
             if terminal not in ("CHECKED_NOT_OK", "PARSE_ERROR", "CHECKED_OK"):
                 raise ValueError("ЧЗ не подтвердил завершение обработки исходного документа")
+            # FTS_CONTROL is retryable only when ЧЗ has terminally rejected this
+            # exact document because the response from ФТС was absent.
+            allow_fts_control = (
+                terminal == "CHECKED_NOT_OK"
+                and missing_fts_response_error(document)
+            )
+        # The worker calls this again immediately before dispatch, but current
+        # code statuses are checked separately by worker.preflight(). Avoid
+        # requiring the previous statusEx snapshot to remain unchanged.
+        if not check_codes:
+            return allow_fts_control
         info = self.info(cises + [a["atk"] for a in products])
         inn = self.config()["inn"]
+        allowed_status_ex = (None, "EMPTY", "FTS_RESPOND_NOT_OK")
+        if allow_fts_control:
+            allowed_status_ex += ("FTS_CONTROL",)
         if any(ci.get("status") != "APPLIED" or ci.get("ownerInn") != inn
-               or ci.get("statusEx") not in (None, "EMPTY", "FTS_RESPOND_NOT_OK") for ci in info.values()):
+               or ci.get("statusEx") not in allowed_status_ex for ci in info.values()):
             raise ValueError("Не все КМ и АТК готовы к повторному вводу. Возможен ввод через ЛК ЧЗ или ожидание ФТС; требуется сверка")
         if any(info[c["cis"]].get("parent") != a["atk"] or info[c["cis"]].get("emissionType") != "FOREIGN"
                for a in products for c in a["children"]):
             raise ValueError("Состав АТК в ЧЗ изменился; повтор запрещён")
         if terminal == "CHECKED_OK" and not any(info[cis].get("statusEx") == "FTS_RESPOND_NOT_OK" for cis in cises):
             raise ValueError("Документ принят, отрицательное решение ФТС не подтверждено; повтор запрещён")
+        return allow_fts_control
 
     def poll(self, op):
         ext = op["external_id"]
