@@ -2923,7 +2923,8 @@ class Service:
                            for c in codes if c["atk_id"] == a["id"]]} for a in scope["atks"]]}
             if not payload["trade_participant_inn"]:
                 raise ValueError("Настройте ИНН организации перед отправкой")
-            op = self.queue(db, "introduce", ("introduce:retry:" if retry_id else "introduce:") + uid(), payload, doc_id)
+            retry_key = (f"introduce:retry:{retry_id}:" if retry_id else "introduce:") + uid()
+            op = self.queue(db, "introduce", retry_key, payload, doc_id)
             if retry_id:
                 # Preserve the signed original and its error, but retire it from all queues.
                 db.execute("UPDATE operations SET state='cancelled',updated=? WHERE id=?", (now(), retry_id))

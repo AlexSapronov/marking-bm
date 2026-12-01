@@ -631,6 +631,102 @@ def test_correct_failed_fts_introduction(env, terminal):
     assert s.store.one("SELECT state FROM operations WHERE id=?", (new["id"],))["state"] == "done"
 
 
+
+
+def set_missing_fts_response_state(remote, old, *, terminal="CHECKED_NOT_OK", message="Отсутствует ответ от ФТС"):
+    import json
+    document = remote.documents[old["external_id"]]
+    document["status"] = terminal
+    document["errors"] = [{"message": message}]
+    for product in json.loads(old["payload"])["products_list"]:
+        remote.atk_status_ex[product["atk"]] = "FTS_CONTROL"
+        for item in product["children"]:
+            remote.codes[item["cis"]]["statusEx"] = "FTS_CONTROL"
+
+
+def retry_introduction_body(logist, url, old):
+    scope = logist.get(url + "/introduction", params={"retry_id": old["id"]}).json()
+    body = {
+        "retry_id": old["id"],
+        "snapshot": scope["snapshot"],
+        "declaration_number": "10000000/021026/0000002",
+        "declaration_date": "2026-10-02",
+        "countries": {line["id"]: "156" for line in scope["lines"]},
+    }
+    return body
+
+
+def test_retry_allows_fts_control_after_terminal_missing_fts_response(env):
+    app, s, remote, logist, _, url, old = failed_fts_introduction(env)
+    set_missing_fts_response_state(remote, old)
+    body = retry_introduction_body(logist, url, old)
+    result = logist.post(url + "/introduce", json=body)
+    assert result.status_code == 200, result.text
+
+    new = s.store.one("SELECT * FROM operations WHERE id=?", (result.json()["id"],))
+    previous = s.store.one("SELECT * FROM operations WHERE id=?", (old["id"],))
+    assert previous["state"] == "cancelled"
+    assert f"introduce:retry:{old['id']}:" in new["op_key"]
+
+    # The worker repeats the source-document and FTS_CONTROL checks before
+    # sending; a valid terminal missing-response result must pass both layers.
+    sign_all(s)
+    app.state.worker.tick()
+    new = s.store.one("SELECT * FROM operations WHERE id=?", (new["id"],))
+    assert new["state"] == "submitted", new["error"]
+    assert new["external_id"]
+    submissions = [
+        call for call in remote.calls
+        if call[1].endswith("/lk/documents/create")
+        and call[2]["type"] == "LP_FTS_INTRODUCE"
+    ]
+    assert len(submissions) == 2
+
+    advance(app)
+    assert s.store.one("SELECT state FROM operations WHERE id=?", (new["id"],))["state"] == "done"
+
+
+@pytest.mark.parametrize(
+    ("terminal", "message"),
+    [
+        ("CHECKED_NOT_OK", "Другая ошибка обработки документа"),
+        ("IN_PROGRESS", "Отсутствует ответ от ФТС"),
+    ],
+)
+def test_retry_does_not_allow_fts_control_for_other_or_nonterminal_errors(env, terminal, message):
+    app, s, remote, logist, _, url, old = failed_fts_introduction(env)
+    set_missing_fts_response_state(remote, old, terminal=terminal, message=message)
+    body = retry_introduction_body(logist, url, old)
+    response = logist.post(url + "/introduce", json=body)
+    assert response.status_code in (409, 422), response.text
+    assert len(s.store.all("SELECT id FROM operations WHERE kind='introduce'")) == 1
+
+
+def test_retry_rechecks_missing_fts_response_before_dispatch(env):
+    app, s, remote, logist, _, url, old = failed_fts_introduction(env)
+    set_missing_fts_response_state(remote, old)
+    body = retry_introduction_body(logist, url, old)
+    response = logist.post(url + "/introduce", json=body)
+    assert response.status_code == 200, response.text
+    new_id = response.json()["id"]
+
+    # The CRPT result changes after the form was submitted. Do not send based
+    # on a stale allowance captured at request time.
+    remote.documents[old["external_id"]]["errors"] = [
+        {"message": "Другая ошибка обработки документа"}
+    ]
+    sign_all(s)
+    app.state.worker.tick()
+
+    new = s.store.one("SELECT * FROM operations WHERE id=?", (new_id,))
+    assert new["state"] == "preflight_blocked"
+    submissions = [
+        call for call in remote.calls
+        if call[1].endswith("/lk/documents/create")
+        and call[2]["type"] == "LP_FTS_INTRODUCE"
+    ]
+    assert len(submissions) == 1
+
 @pytest.mark.parametrize("unsafe", ["already_introduced", "pending", "fts_control", "accepted_without_rejection"])
 def test_correction_refuses_unsafe_retry(env, unsafe):
     import json

@@ -276,7 +276,24 @@ class Worker:
         if op["kind"] == "introduce":
             payload = json.loads(op["payload"])
             retry = op["op_key"].startswith("introduce:retry:")
-            allowed_status_ex = (None, "EMPTY", "FTS_RESPOND_NOT_OK") if retry else (None, "EMPTY", "FTS_RESPOND_NOT_OK", "FTS_CONTROL")
+            allow_fts_control = False
+            if retry:
+                # New retry keys retain the source operation ID so the worker
+                # can re-check the terminal CRPT error immediately before send.
+                key_parts = op["op_key"].split(":", 3)
+                if len(key_parts) == 4:
+                    previous = self.db.one(
+                        "SELECT * FROM operations WHERE id=? AND kind='introduce' AND state='cancelled'",
+                        (key_parts[2],),
+                    )
+                    if not previous:
+                        raise ValueError("Исходная операция повтора не найдена; требуется сверка")
+                    allow_fts_control = self.g.verify_introduction_retry(previous)
+            allowed_status_ex = (None, "EMPTY", "FTS_RESPOND_NOT_OK")
+            if not retry:
+                allowed_status_ex += ("FTS_CONTROL",)
+            elif allow_fts_control:
+                allowed_status_ex += ("FTS_CONTROL",)
             for product in payload["products_list"]:
                 codes = [self.db.one("SELECT * FROM codes WHERE cis=?", (c["cis"],)) for c in product["children"]]
                 if any(c is None for c in codes):

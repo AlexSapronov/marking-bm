@@ -22,6 +22,7 @@ class Registry:
         self.blocks = {}
         self.reports = {}
         self.atks = {}
+        self.atk_status_ex = {}
         self.disaggregated_atks = set()
         self.documents = {}
         self.calls = []
@@ -58,7 +59,7 @@ class Registry:
                         "requestedCis": cis,
                         "status": "DISAGGREGATION" if cis in self.disaggregated_atks else "APPLIED",
                         "ownerInn": "7700000000",
-                        "statusEx": None,
+                        "statusEx": self.atk_status_ex.get(cis),
                     }
                 else:
                     ci = self.codes[cis]
