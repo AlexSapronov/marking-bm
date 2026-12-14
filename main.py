@@ -467,6 +467,13 @@ def create_app(settings=None, gateway_factory=Gateway, run_worker=True):
     class CorrectionReturn(BaseModel):
         fingerprint: str
 
+    class CorrectionCancel(BaseModel):
+        revision: int
+
+    @app.post("/api/admin/documents/{doc_id}/cancel-correction")
+    def cancel_correction(doc_id: str, body: CorrectionCancel, s=Depends(admin)):
+        return service.cancel_correction(doc_id, s["username"], body.revision, True)
+
     class CorrectionSave(BaseModel):
         replacements: dict[str, str]
 
@@ -1427,6 +1434,13 @@ def create_app(settings=None, gateway_factory=Gateway, run_worker=True):
     @app.post("/api/admin/operations/{op_id}/retry")
     def admin_retry_report(op_id: str, s=Depends(admin)):
         return service.retry_rejected_report(op_id, s["username"], admin=True)
+
+    class FixedRetry(BaseModel):
+        code_ids: list[str] = Field(min_length=1)
+
+    @app.post("/api/admin/operations/{op_id}/retry-without-ai30")
+    def admin_retry_fixed_report(op_id: str, body: FixedRetry, s=Depends(admin)):
+        return service.retry_rejected_report(op_id, s["username"], admin=True, fixed_ids=body.code_ids)
 
     class AttentionBody(BaseModel):
         resolved: bool

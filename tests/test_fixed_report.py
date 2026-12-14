@@ -74,3 +74,44 @@ def test_mixed_report(env, state):
         assert original[0][:38] not in [raw[:38] for raw in codes]
     for raw in codes:
         assert raw[38:] == GS + "93dGVz" + (GS + "301" if raw[2:16] == GTIN else "")
+
+
+def test_three_fixed_codes_after_partial_correction(env):
+    app, service, registry = env
+    doc = service.create("alice", "LED-3", "Supplier")
+    lines = [
+        ["LED" + str(i), g, n, 1, TN]
+        for i, (g, n) in enumerate(zip(FIXED, (30, 40, 60), strict=True))
+    ]
+    lines.append(["OTHER", GTIN, 1, 2, TN])
+    preview = service.preview(doc, "alice", lines)
+    service.save_lines(doc, "alice", lines, 0, preview["fingerprint"])
+    service.order(doc, "alice")
+    advance(app)
+    service.transferred(doc, "alice", 1)
+    service.batch("alice", [doc], "2026-01-01")
+    sign_all(service)
+    app.state.worker.tick()
+    op = service.store.one(
+        "SELECT * FROM operations WHERE doc_id=? AND kind='report'", (doc,)
+    )
+    codes = service.store.all("SELECT * FROM codes WHERE doc_id=?", (doc,))
+    registry.partial_report[op["external_id"]] = {
+        c["cis"] for c in codes if c["gtin"] == GTIN
+    }
+    app.state.worker.tick()
+    actor = "administrator"
+    plan = service.correction_plan(doc, actor, True)
+    d = service.return_for_correction(doc, actor, plan["fingerprint"], True)
+    service.cancel_correction(doc, actor, d["revision"], True)
+    pending = [c for c in codes if c["gtin"] in FIXED]
+    result = service.retry_rejected_report(
+        op["id"], actor, True, fixed_ids=[c["id"] for c in pending]
+    )
+    report = service.store.one(
+        "SELECT payload FROM operations WHERE id=?", (result["id"],)
+    )
+    assert result["codes_for_retry"] == 3
+    assert set(json.loads(report["payload"])["sntins"]) == {c["raw"] for c in pending}
+    advance(app)
+    assert service.get(doc, actor, True)["status"] == "done"
