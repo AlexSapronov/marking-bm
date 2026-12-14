@@ -7,6 +7,21 @@ from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 
+def fixed_report_quantities():
+    from .excel import valid_gtin
+
+    result = {}
+    value = os.getenv("BM_REPORT_FIXED_QUANTITIES", "").strip()
+    if value:
+        for entry in value.split(","):
+            gtin, _, count = entry.strip().partition("=")
+            if (not valid_gtin(gtin) or gtin in result or not count.isascii()
+                    or not count.isdigit() or not 1 <= len(count) <= 8 or int(count) < 1):
+                raise ValueError("BM_REPORT_FIXED_QUANTITIES: ожидается GTIN=количество без повторов")
+            result[gtin] = int(count)
+    return result
+
+
 @dataclass
 class Settings:
     data_dir: Path = field(
@@ -45,6 +60,8 @@ class Settings:
 
     receipt_bridge_url: str = field(default_factory=lambda: os.getenv("BM_RECEIPT_BRIDGE_URL", "").rstrip("/"))
     receipt_bridge_key: str = field(default_factory=lambda: os.getenv("BM_RECEIPT_BRIDGE_KEY", ""))
+
+    report_fixed_quantities: dict[str, int] = field(default_factory=fixed_report_quantities)
 
     def __post_init__(self):
         if self.receipt_bridge_url:
