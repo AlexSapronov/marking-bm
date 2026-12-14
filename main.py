@@ -467,6 +467,13 @@ def create_app(settings=None, gateway_factory=Gateway, run_worker=True):
     class CorrectionReturn(BaseModel):
         fingerprint: str
 
+    class CorrectionCancel(BaseModel):
+        revision: int
+
+    @app.post("/api/admin/documents/{doc_id}/cancel-correction")
+    def cancel_correction(doc_id: str, body: CorrectionCancel, s=Depends(admin)):
+        return service.cancel_correction(doc_id, s["username"], body.revision, True)
+
     class CorrectionSave(BaseModel):
         replacements: dict[str, str]
 

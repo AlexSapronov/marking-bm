@@ -163,3 +163,35 @@ def test_replacement_uses_verified_pool_and_pdf_retry_preserves_assignments(env)
     s.retry_labels(doc, 'alice')
     assert s.get(doc, 'alice')['status'] == 'ready'
     assert s.store.one('SELECT COUNT(*) n FROM assignments WHERE doc_id=? AND active=1', (doc,))['n'] == 3
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_cancel_before_replacement_then_retry(env, partial):
+    app, s, registry = env
+    doc, good, original = failed_document(env, partial)
+    admin = client(app, "administrator", True)
+    plan = s.correction_plan(doc, "administrator", True)
+    d = s.return_for_correction(doc, "administrator", plan["fingerprint"], True)
+    url = f"/api/admin/documents/{doc}/cancel-correction"
+    body = {"revision": d["revision"]}
+    assert client(app, "alice").post(url, json=body).status_code == 403
+    assert admin.post(url, json={"revision": d["revision"] - 1}).status_code == 409
+    before = s.store.all("SELECT * FROM codes WHERE doc_id=? ORDER BY id", (doc,))
+    assert admin.post(url, json=body).status_code == 200
+    assert admin.post(url, json=body).status_code == 409
+    restored = s.get(doc, "alice")
+    assert restored["report_issue"]["id"] == original["id"]
+    assert restored["current_version"] == restored["transferred_version"] == 1
+    assert not restored["has_correction"]
+    assert s.store.all("SELECT * FROM codes WHERE doc_id=? ORDER BY id", (doc,)) == before
+    assert len(registry.orders) == len(registry.reports) == 1
+    assert s.store.one("SELECT COUNT(*) n FROM operations WHERE kind='report'")["n"] == 1
+    if partial:
+        s.settings.report_fixed_quantities = {GTIN: 7}
+    retry = s.retry_rejected_report(original["id"], "administrator", True)
+    assert retry["codes_for_retry"] == (1 if partial else 3)
+    if partial:
+        report = s.store.one("SELECT payload FROM operations WHERE id=?", (retry["id"],))
+        assert json.loads(report["payload"])["sntins"] == [c["raw"] for c in before if c["pn"] == "BAD"]
+    advance(app)
+    assert s.get(doc, "alice")["status"] == "done"

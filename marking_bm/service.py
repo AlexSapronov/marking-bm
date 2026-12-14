@@ -2138,6 +2138,38 @@ class Service:
             audit(db, actor, "Возвращено на исправление GTIN после сверки ЧЗ", doc_id, plan)
         return self.get(doc_id, actor, True)
 
+    def cancel_correction(self, doc_id, actor, revision, admin=False):
+        if not admin:
+            raise PermissionError("Отмена исправления доступна только администратору")
+        with self.store.transaction() as db:
+            d = self.document(db, doc_id, actor, True)
+            if d["status"] != "correction" or d["revision"] != revision:
+                raise Conflict("Накладная изменилась. Обновите страницу")
+            self.correction_guard(db, doc_id)
+            saved = one(db, "SELECT snapshot FROM document_corrections WHERE doc_id=?", (doc_id,))
+            op = one(db, "SELECT * FROM operations WHERE doc_id=? AND kind='report' ORDER BY rowid DESC LIMIT 1", (doc_id,))
+            if not saved or not op or not op["external_id"] or op["state"] not in ("partial", "rejected"):
+                raise Conflict("Нет подтверждённого отчёта для возврата")
+            self.require_operation_active(db, op)
+            plan = json.loads(saved["snapshot"])
+            if (plan["doc_id"] != doc_id or plan["revision"] + 1 != revision
+                    or plan["operation"] != op["id"] or plan["state"] != op["state"]):
+                raise Conflict("Отчёт изменился. Требуется сверка")
+            lines = rows(db, "SELECT * FROM lines WHERE doc_id=? ORDER BY id", (doc_id,))
+            codes = rows(db, "SELECT * FROM codes WHERE doc_id=? ORDER BY id", (doc_id,))
+            if (lines != [{k: v for k, v in line.items() if k not in ("applied", "emitted", "editable")}
+                          for line in plan["lines"]]
+                    or len(codes) != len(plan["codes"])
+                    or any(c["atk_id"] or c["external_status"] != old["verified_status"]
+                           or any(c[k] != old[k] for k in ("id", "raw", "cis", "gtin", "pn", "quantity", "tnved"))
+                           for c, old in zip(codes, plan["codes"], strict=True))):
+                raise Conflict("Состав или статус КМ изменился. Требуется сверка")
+            db.execute("DELETE FROM document_corrections WHERE doc_id=?", (doc_id,))
+            db.execute("UPDATE documents SET status='reporting',transferred_version=current_version,"
+                       "revision=revision+1,updated=? WHERE id=?", (now(), doc_id))
+            audit(db, actor, "Отменено несохранённое исправление GTIN", doc_id, {"operation": op["id"]})
+        return {"status": "reporting"}
+
     def save_correction(self, doc_id, actor, replacements, admin=False):
         if not admin:
             raise PermissionError("Исправление доступно только администратору")
