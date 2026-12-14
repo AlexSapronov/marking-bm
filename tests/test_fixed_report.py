@@ -115,3 +115,76 @@ def test_three_fixed_codes_after_partial_correction(env):
     assert set(json.loads(report["payload"])["sntins"]) == {c["raw"] for c in pending}
     advance(app)
     assert service.get(doc, actor, True)["status"] == "done"
+
+
+def test_rejected_subset_after_partial_allows_verified_retry_once(env):
+    from conftest import client
+
+    app, service, registry = env
+    actor = "administrator"
+    admin = client(app, actor, True)
+    doc = service.create("alice", "LED-REJECTED", "Supplier")
+    lines = [
+        ["LED" + str(i), g, n, 1, TN]
+        for i, (g, n) in enumerate(zip(FIXED, (30, 40, 60), strict=True))
+    ]
+    lines.append(["OTHER", GTIN, 1, 2, TN])
+    preview = service.preview(doc, "alice", lines)
+    service.save_lines(doc, "alice", lines, 0, preview["fingerprint"])
+    service.order(doc, "alice")
+    advance(app)
+    service.transferred(doc, "alice", 1)
+    service.batch("alice", [doc], "2026-01-01")
+    codes = service.store.all("SELECT * FROM codes WHERE doc_id=?", (doc,))
+    pending = [c for c in codes if c["gtin"] in FIXED]
+
+    def process(partial=False):
+        sign_all(service)
+        app.state.worker.tick()
+        op = service.store.one(
+            "SELECT * FROM operations WHERE doc_id=? AND kind='report' ORDER BY rowid DESC LIMIT 1",
+            (doc,),
+        )
+        if partial:
+            registry.partial_report[op["external_id"]] = {
+                c["cis"] for c in codes if c["gtin"] == GTIN
+            }
+        else:
+            registry.fail_report.add(op["external_id"])
+        app.state.worker.tick()
+        return op
+
+    original = process(True)
+    service.retry_rejected_report(original["id"], actor, True)
+    rejected = process()
+    issue = service.get(doc, actor, True)["report_issue"]
+    assert issue["state"] == "rejected" and issue["can_omit_ai30"]
+    assert len(json.loads(rejected["payload"])["sntins"]) == 3
+    url = f"/api/admin/operations/{rejected['id']}/retry-without-ai30"
+    body = {"code_ids": [c["id"] for c in pending]}
+    first = registry.codes[pending[0]["cis"]]
+    for key, wrong in (
+        ("status", "APPLIED"),
+        ("ownerInn", "0000000000"),
+        ("parent", "ATK"),
+    ):
+        old = first[key]
+        first[key] = wrong
+        assert admin.post(url, json=body).status_code == 409
+        first[key] = old
+    response = admin.post(url, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["codes_for_retry"] == 3
+    clean = process()
+    assert set(json.loads(clean["payload"])["sntins"]) == {c["raw"] for c in pending}
+    issue = service.get(doc, actor, True)["report_issue"]
+    assert issue["already_without_ai30"] and not issue["can_omit_ai30"]
+    assert (
+        admin.post(
+            f"/api/admin/operations/{clean['id']}/retry-without-ai30", json=body
+        ).status_code
+        == 409
+    )
+    service.retry_rejected_report(clean["id"], actor, True)
+    advance(app)
+    assert service.get(doc, actor, True)["status"] == "done"

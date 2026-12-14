@@ -423,7 +423,7 @@ class Service:
             )
             d["operations"] = rows(
                 db,
-                "SELECT id,kind,state,external_id,error,created,updated FROM operations WHERE doc_id=? ORDER BY created",
+                "SELECT id,kind,state,external_id,error,created,updated FROM operations WHERE doc_id=? ORDER BY created,rowid",
                 (doc_id,),
             )
             for operation in d["operations"]:
@@ -447,6 +447,20 @@ class Service:
                 and not latest_report["stopped"]
                 else None
             )
+            if admin and d["report_issue"] and latest_report["external_id"]:
+                # Only expose eligibility flags, never return the signed payload or crypto tails.
+                saved = one(db, "SELECT payload FROM operations WHERE id=?", (latest_report["id"],))
+                try:
+                    sent = [parse(raw) for raw in json.loads(saved["payload"])["sntins"]]
+                except (KeyError, TypeError, ValueError):
+                    # An unreadable historical report must not prevent opening the invoice.
+                    sent = []
+                pending = {c["cis"] for c in d["codes"] if c["external_status"] == "EMITTED"}
+                with_ai30 = {c.cis for c in sent if c.quantity is not None}
+                d["report_issue"]["can_omit_ai30"] = bool(pending and pending <= with_ai30 and (
+                    latest_report["state"] == "partial" or len(sent) == len(pending)
+                ))
+                d["report_issue"]["already_without_ai30"] = bool(sent and not with_ai30)
             d["display_status"] = "report_error" if d["report_issue"] else d["status"]
             d["waiting_for_oms_auth"] = (
                 d["status"] == "receiving"
@@ -2232,14 +2246,14 @@ class Service:
         op = self.store.one("SELECT * FROM operations WHERE id=?", (op_id,))
         if not op or op["kind"] != "report" or op["state"] not in ("rejected", "partial") or not op["external_id"]:
             raise Conflict("Повторная отправка доступна после подтверждённого отказа или частичной обработки СУЗ")
-        if fixed_ids is not None and (op["state"] != "partial" or not fixed_ids):
-            raise Conflict("Нужен частично принятый отчёт и подтверждённый список КМ")
+        if fixed_ids is not None and not fixed_ids:
+            raise Conflict("Нужен подтверждённый список КМ")
         payload = json.loads(op["payload"])
         originals = {parse(raw).cis: raw for raw in payload["sntins"]}
         if len(originals) != len(payload["sntins"]):
             raise Conflict("В отчёте повторяются КМ. Требуется сверка")
         remote = None
-        if op["state"] == "partial":
+        if op["state"] == "partial" or fixed_ids is not None:
             # Never hold a write transaction while making an external HTTP call.
             remote = self.gateway.info(list(originals))
             inn = self.config()["inn"]
@@ -2251,7 +2265,9 @@ class Service:
                 raise Conflict("Статусы или владельцы отдельных КМ не подтверждены ГИС МТ. Нужна сверка")
             failed_cises = {cis for cis in originals if remote[cis]["status"] == "EMITTED"}
             successful_cises = set(originals) - failed_cises
-            if not failed_cises or not successful_cises:
+            if op["state"] == "rejected" and successful_cises:
+                raise Conflict("ГИС МТ уже подтверждает нанесение части отклонённого отчёта. Нужна сверка")
+            if op["state"] == "partial" and (not failed_cises or not successful_cises):
                 raise Conflict("Сведения ГИС МТ не подтверждают частичную обработку. Сверьте отчёт в ЛК СУЗ")
         else:
             failed_cises = set(originals)
