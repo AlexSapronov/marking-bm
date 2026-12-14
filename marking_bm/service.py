@@ -9,7 +9,7 @@ import zipfile
 from pypdf import PdfReader, PdfWriter
 from .db import now, uid, dumps, audit
 from .excel import validate_rows, xlsx
-from .codes import with_quantity, parse
+from .codes import GS, with_quantity, parse
 from .supplier_xls import codes_xls
 from .labels import render_label
 
@@ -1023,6 +1023,19 @@ class Service:
             (doc_id,),
         )
 
+    def report_code(self, raw):
+        code = parse(raw)
+        expected = self.settings.report_fixed_quantities.get(code.gtin)
+        if expected is None or code.quantity is None:
+            return raw
+        if code.quantity != expected:
+            raise Conflict(
+                f"GTIN {code.gtin}: в КМ {code.quantity} шт., фиксированное количество {expected}. "
+                "Сверьте накладную и карточку товара"
+            )
+        # parse validated the final AI 30 after the fixed-length crypto tail.
+        return raw[:raw.rindex(GS + "30")]
+
     def queue(self, db, kind, key, payload, doc_id=None, group_id=None):
         if kind == "disaggregate":
             if not doc_id or not (self.document_stopped(db, doc_id) or one(db, "SELECT doc_id FROM cargo_reworks WHERE doc_id=?", (doc_id,))):
@@ -1034,6 +1047,8 @@ class Service:
         existing = one(db, "SELECT * FROM operations WHERE op_key=?", (key,))
         if existing:
             return existing["id"]
+        if kind == "report" and self.settings.report_fixed_quantities:
+            payload = {**payload, "sntins": [self.report_code(raw) for raw in payload["sntins"]]}
         op = uid()
         body = dumps(payload)
         db.execute(
