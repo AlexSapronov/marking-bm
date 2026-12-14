@@ -418,7 +418,7 @@ class Service:
             )
             d["codes"] = rows(
                 db,
-                "SELECT id,cis,pn,quantity,tnved,external_status,local_state,atk_id FROM codes WHERE doc_id=?",
+                "SELECT id,cis,gtin,pn,quantity,tnved,external_status,local_state,atk_id FROM codes WHERE doc_id=?",
                 (doc_id,),
             )
             d["operations"] = rows(
@@ -2223,13 +2223,17 @@ class Service:
             audit(db, actor, "Исправлен GTIN; прежние КМ исключены из использования", doc_id, changes)
         return self.order(doc_id, actor, True, repack=True)
 
-    def retry_rejected_report(self, op_id, actor, admin=False):
+    def retry_rejected_report(self, op_id, actor, admin=False, *, fixed_ids=None):
+        if fixed_ids is not None and not admin:
+            raise PermissionError("Разовый повтор без AI 30 доступен только администратору")
         # A new signed report is allowed only after an explicit terminal result.
         # PARTIALLY requires a read-only lookup of EACH CIS first: never replay
         # codes that the registry already considers applied.
         op = self.store.one("SELECT * FROM operations WHERE id=?", (op_id,))
         if not op or op["kind"] != "report" or op["state"] not in ("rejected", "partial") or not op["external_id"]:
             raise Conflict("Повторная отправка доступна после подтверждённого отказа или частичной обработки СУЗ")
+        if fixed_ids is not None and (op["state"] != "partial" or not fixed_ids):
+            raise Conflict("Нужен частично принятый отчёт и подтверждённый список КМ")
         payload = json.loads(op["payload"])
         originals = {parse(raw).cis: raw for raw in payload["sntins"]}
         if len(originals) != len(payload["sntins"]):
@@ -2274,6 +2278,19 @@ class Service:
                 raise Conflict("Исходный состав КМ изменился. Нужна сверка")
             if any(owned[cis] != "EMITTED" for cis in failed_cises):
                 raise Conflict("Часть КМ уже нанесена или изменила статус. Повторная отправка запрещена")
+            if fixed_ids is not None:
+                self.correction_guard(db, op["doc_id"])
+                pending = rows(db, "SELECT * FROM codes WHERE doc_id=? AND external_status='EMITTED'", (op["doc_id"],))
+                if (len(pending) != len(fixed_ids) or {c["id"] for c in pending} != set(fixed_ids)
+                        or {c["cis"] for c in pending} != failed_cises
+                        or any(status not in ("APPLIED", "EMITTED") for status in owned.values())
+                        or any(remote[cis].get("parent") for cis in originals)):
+                    raise Conflict("Список ненанесённых КМ не совпал со сверкой ГИС МТ. Отчёт не создан")
+                for c in pending:
+                    raw = originals[c["cis"]]
+                    if (c["atk_id"] or parse(raw).gtin != c["gtin"]
+                            or with_quantity(c["raw"], c["quantity"]) != raw):
+                        raise Conflict("КМ или значение AI 30 не соответствует исходному отчёту")
             if remote is not None:
                 if any(owned[cis] not in ("EMITTED", "APPLIED") for cis in successful_cises):
                     raise Conflict("Неожиданный локальный статус КМ")
@@ -2288,6 +2305,9 @@ class Service:
             retry_payload["sntins"] = [
                 raw for raw in payload["sntins"] if parse(raw).cis in failed_cises
             ]
+            if fixed_ids is not None:
+                bases = {c["cis"]: c["raw"] for c in pending}
+                retry_payload["sntins"] = [bases[parse(raw).cis] for raw in retry_payload["sntins"]]
             new_id = self.queue(
                 db, "report", "report:retry:" + uid(),
                 retry_payload, op["doc_id"], op["group_id"]
@@ -2297,7 +2317,7 @@ class Service:
                 op["doc_id"],
                 {"previous_operation": op_id, "new_operation": new_id,
                  "external_id": op["external_id"], "codes_for_retry": len(failed_cises),
-                 "codes_already_applied": len(successful_cises)},
+                 "codes_already_applied": len(successful_cises), "without_ai30": fixed_ids is not None},
             )
             return {"id": new_id, "previous_id": op_id, "state": "signing",
                     "codes_for_retry": len(failed_cises),

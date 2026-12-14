@@ -195,3 +195,29 @@ def test_cancel_before_replacement_then_retry(env, partial):
         assert json.loads(report["payload"])["sntins"] == [c["raw"] for c in before if c["pn"] == "BAD"]
     advance(app)
     assert s.get(doc, "alice")["status"] == "done"
+
+
+def test_one_time_fixed_retry_matches_exact_pending_set(env):
+    app, s, registry = env
+    doc, good, original = failed_document(env)
+    admin = client(app, "administrator", True)
+    plan = s.correction_plan(doc, "administrator", True)
+    d = s.return_for_correction(doc, "administrator", plan["fingerprint"], True)
+    s.cancel_correction(doc, "administrator", d["revision"], True)
+    url = f"/api/admin/operations/{original['id']}/retry-without-ai30"
+    bad = s.store.one("SELECT * FROM codes WHERE doc_id=? AND pn='BAD'", (doc,))
+    body = {"code_ids": [bad["id"]]}
+    assert client(app, "alice").post(url, json=body).status_code == 403
+    assert admin.post(url, json={"code_ids": [good[0]["id"]]}).status_code == 409
+    registry.codes[bad["cis"]]["parent"] = "ATK"
+    assert admin.post(url, json=body).status_code == 409
+    registry.codes[bad["cis"]]["parent"] = None
+    response = admin.post(url, json=body)
+    assert response.status_code == 200, response.text
+    assert admin.post(url, json=body).status_code == 409
+    report = s.store.one("SELECT payload FROM operations WHERE id=?", (response.json()["id"],))
+    assert json.loads(report["payload"])["sntins"] == [bad["raw"]]
+    assert not s.settings.report_fixed_quantities
+    advance(app)
+    assert s.get(doc, "alice")["status"] == "done"
+    assert s.store.one("SELECT COUNT(*) n FROM atks")["n"] == 1
