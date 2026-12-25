@@ -470,6 +470,7 @@ def test_shared_atk_introduces_all_connected_invoices_together(env):
     assert response.status_code == 200, response.text
     advance(app)
     assert all(s.store.one("SELECT status FROM documents WHERE id=?", (i,))["status"] == "archive" for i in ids)
+    assert all(s.store.one("SELECT introduced FROM receipt_deliveries WHERE doc_id=?", (i,))["introduced"] for i in ids)
     archived = logist.get("/api/logistics/atks?archive=true&q=SHARED").json()
     assert len(archived) == 1 and set(archived[0]["invoices"]) == {"SHARED-1", "SHARED-2"}
 
@@ -498,6 +499,7 @@ def test_fts_does_not_archive_without_every_code_confirmed(env, outcome):
     assert s.get(ids[0], "alice")["status"] == "done"
     assert s.store.one("SELECT state FROM operations WHERE id=?", (op_id,))["state"] != "done"
     assert not s.store.one("SELECT op_id FROM receipts WHERE op_id=?", (op_id,))
+    assert not s.store.one("SELECT introduced FROM receipt_deliveries WHERE doc_id=?", (ids[0],))["introduced"]
 
 
 def test_lost_fts_response_is_never_sent_again(env):
