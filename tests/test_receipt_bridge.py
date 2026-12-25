@@ -381,3 +381,27 @@ def test_admin_retry_preserves_payload_and_revision(env):
     after = s.store.one('SELECT * FROM receipt_deliveries WHERE doc_id=?', (doc,))
     assert after['revision'] == before['revision'] and after['payload'] == before['payload']
     assert after['state'] == 'pending' and after['next_attempt'] == 0 and after['error'] is None
+
+
+def test_introduction_during_delivery_retries_without_new_revision(env):
+    from marking_bm.receipt_bridge import enqueue_introduced
+    _, s, _ = env
+    ids = prepare(env)
+    s.settings.receipt_bridge_url = "http://localhost:8000"
+    s.settings.receipt_bridge_key = "k" * 48
+    calls = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        doc_id = body["source_document"]
+        calls.append((doc_id, request.url.path))
+        if not request.url.path.endswith("/introduced"):
+            with s.store.transaction() as db:
+                enqueue_introduced(db, s.config(), doc_id)
+        return httpx.Response(200, json={"document_id": doc_id, "revision": 1, "status": "unchanged"})
+
+    deliver(s, httpx.MockTransport(handle))
+    assert all(r["state"] == "pending" for r in s.store.all("SELECT * FROM receipt_deliveries"))
+    deliver(s, httpx.MockTransport(handle))
+    assert sorted(i for i, path in calls if path.endswith("/receipts/introduced")) == sorted(ids)
+    assert all(r["state"] == "delivered" for r in s.store.all("SELECT * FROM receipt_deliveries"))

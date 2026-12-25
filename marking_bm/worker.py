@@ -611,7 +611,9 @@ class Worker:
                     raise ValueError("Нет подтверждения ввода в оборот всех КМ")
                 for cis in expected:
                     db.execute("UPDATE codes SET external_status='INTRODUCED',local_state='introduced',reuse_allowed=0,checked=? WHERE cis=?", (now(), cis))
+                from .receipt_bridge import enqueue_introduced
                 for d in rows(db, "SELECT doc_id FROM introduction_documents WHERE op_id=?", (op["id"],)):
+                    enqueue_introduced(db, self.s.config(), d["doc_id"])
                     db.execute("UPDATE documents SET status='archive',updated=? WHERE id=?", (now(), d["doc_id"]))
                     audit(db, "system", "Ввод в оборот подтверждён ГИС МТ. Накладная завершена", d["doc_id"], {"operation": op["id"], "external_id": op["external_id"]})
             elif kind == "report":

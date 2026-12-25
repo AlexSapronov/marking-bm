@@ -24,6 +24,21 @@ def init_schema(db):
         db.execute(
             "ALTER TABLE receipt_deliveries ADD COLUMN historical INTEGER NOT NULL DEFAULT 0"
         )
+    if "introduced" not in {r[1] for r in db.execute("PRAGMA table_info(receipt_deliveries)")}:
+        db.execute("ALTER TABLE receipt_deliveries ADD COLUMN introduced INTEGER NOT NULL DEFAULT 0")
+
+
+def enqueue_introduced(db, config, doc_id):
+    # Reuse the original composition revision, even if delivery is still pending.
+    job = db.execute("SELECT payload FROM receipt_deliveries WHERE doc_id=?", (doc_id,)).fetchone()
+    if not job:
+        document = db.execute("SELECT * FROM documents WHERE id=?", (doc_id,)).fetchone()
+        codes = db.execute("SELECT * FROM codes WHERE doc_id=?", (doc_id,)).fetchall()
+        enqueue(db, config, [document], codes)
+    elif json.loads(job["payload"]).get("action") == "revoke":
+        return
+    db.execute("""UPDATE receipt_deliveries SET introduced=1,historical=0,state='pending',
+                  attempts=0,next_attempt=0,error=NULL,updated=? WHERE doc_id=?""", (now(), doc_id))
 
 
 def backfill(service, limit=1):
@@ -158,7 +173,7 @@ def enqueue(db, config, documents, codes, historical=False):
             (doc_id,revision,fingerprint,payload,state,updated,historical) VALUES (?,?,?,?,'pending',?,?)
             ON CONFLICT(doc_id) DO UPDATE SET revision=excluded.revision,
             fingerprint=excluded.fingerprint,payload=excluded.payload,state='pending',
-            attempts=0,next_attempt=0,error=NULL,updated=excluded.updated,historical=excluded.historical""",
+            attempts=0,next_attempt=0,error=NULL,updated=excluded.updated,introduced=0,historical=excluded.historical""",
             (
                 document["id"],
                 body["revision"],
@@ -178,7 +193,7 @@ def enqueue_revoke(db, doc_id):
     body = {"source_instance": previous["source_instance"], "source_document": doc_id,
             "revision": job["revision"] + 1, "reason": "Расформирование АТК администратором",
             "action": "revoke", "receipt": previous.get("receipt", previous)}
-    db.execute("UPDATE receipt_deliveries SET revision=?,payload=?,state='pending',historical=0,attempts=0,next_attempt=0,error=NULL,updated=? WHERE doc_id=?",
+    db.execute("UPDATE receipt_deliveries SET revision=?,payload=?,state='pending',introduced=0,historical=0,attempts=0,next_attempt=0,error=NULL,updated=? WHERE doc_id=?",
                (body["revision"], dumps(body), now(), doc_id))
 
 
@@ -227,13 +242,14 @@ def deliver(service, transport=None, limit=10):
                     if reason:
                         with store.transaction() as db:
                             db.execute(
-                                "UPDATE receipt_deliveries SET state='skipped',error=?,updated=? WHERE doc_id=? AND revision=?",
+                                "UPDATE receipt_deliveries SET state='skipped',error=?,updated=? WHERE doc_id=? AND revision=? AND introduced=0",
                                 (reason, now(), job["doc_id"], job["revision"]),
                             )
                         continue
+                suffix = "/revoke" if revoking else "/introduced" if job["introduced"] else ""
                 response = client.post(
                     settings.receipt_bridge_url
-                    + ("/api/integrations/marking-bm/receipts/revoke" if revoking else "/api/integrations/marking-bm/receipts"),
+                    + "/api/integrations/marking-bm/receipts" + suffix,
                     headers={
                         "X-Receipt-Bridge-Key": settings.receipt_bridge_key,
                         "Content-Type": "application/json",
@@ -290,7 +306,7 @@ def deliver(service, transport=None, limit=10):
             with store.transaction() as db:
                 db.execute(
                     """UPDATE receipt_deliveries SET state=?,warehouse_id=?,attempts=attempts+1,
-                    next_attempt=?,error=?,updated=? WHERE doc_id=? AND revision=?""",
+                    next_attempt=?,error=?,updated=? WHERE doc_id=? AND revision=? AND introduced=?""",
                     (
                         "error" if error else delivery_state,
                         warehouse_id,
@@ -299,6 +315,7 @@ def deliver(service, transport=None, limit=10):
                         now(),
                         job["doc_id"],
                         job["revision"],
+                        job["introduced"],
                     ),
                 )
 
